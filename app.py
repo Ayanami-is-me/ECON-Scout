@@ -466,10 +466,11 @@ SENSITIVE_KEYS = {
     "season", "year", "potential", "market_value_eur",
 }
 
-def anonymize_profile(raw: dict) -> tuple[dict, list[str]]:
+def anonymize_profile(raw: dict, rng=None, seed_label=None) -> tuple[dict, list[str]]:
+    gen = rng if rng is not None else random
     removed = []
     cleaned = {}
-    pid = raw.get("player_id") or f"Player_Anon_{random.randint(100, 999)}"
+    pid = raw.get("player_id") or f"Player_Anon_{gen.randint(100, 999)}"
     cleaned["player_id"] = str(pid)
 
     for k, v in raw.items():
@@ -482,7 +483,7 @@ def anonymize_profile(raw: dict) -> tuple[dict, list[str]]:
         if k.lower() == "age" and isinstance(v, (int, float)):
             cleaned[k] = round(float(v), 1)
         elif isinstance(v, (int, float)) and not isinstance(v, bool):
-            new_val = v * random.uniform(0.96, 1.04)
+            new_val = v * gen.uniform(0.96, 1.04)
             cleaned[k] = int(round(new_val)) if isinstance(v, int) else round(new_val, 2)
         elif isinstance(v, dict):
             sub_dict = {}
@@ -491,7 +492,7 @@ def anonymize_profile(raw: dict) -> tuple[dict, list[str]]:
                     removed.append(f"{k}.{sk}")
                     continue
                 if isinstance(sv, (int, float)) and not isinstance(sv, bool):
-                    nv = sv * random.uniform(0.96, 1.04)
+                    nv = sv * gen.uniform(0.96, 1.04)
                     sub_dict[sk] = int(round(nv)) if isinstance(sv, int) else round(nv, 2)
                 else:
                     sub_dict[sk] = sv
@@ -501,7 +502,10 @@ def anonymize_profile(raw: dict) -> tuple[dict, list[str]]:
 
     if "league_tier" not in cleaned:
         cleaned["league_tier"] = "Tier-2 European Developmental League (Masked)"
-    cleaned["anonymization_status"] = "L2_Masked + L3_Perturbed(±4%)"
+    if seed_label is not None:
+        cleaned["anonymization_status"] = f"L2_Masked + L3_Perturbed(±4%, seed={seed_label})"
+    else:
+        cleaned["anonymization_status"] = "L2_Masked + L3_Perturbed(±4%)"
     return cleaned, removed
 
 
@@ -1345,7 +1349,10 @@ elif mode == "2. L4 Canary Audit (4-Agent)":
             render_4agent_canary_cards(res_4, active_models)
 
     with tab_batch:
-        canary_batch_file = st.file_uploader("Upload Cohort (.json / .csv)", type=["json", "csv"], key="canary_batch_up")
+        st.caption("Recommended pipeline: Anonymize once with a fixed seed → Download / Save → Audit in Mode 2 → Reuse exact same cohort in Mode 3.")
+        canary_batch_file = st.file_uploader("Upload Raw or Anonymized Cohort (.json / .csv)", type=["json", "csv"], key="canary_batch_up")
+
+        c_players = None
         if canary_batch_file is not None:
             try:
                 if canary_batch_file.name.lower().endswith(".csv"):
@@ -1357,22 +1364,88 @@ elif mode == "2. L4 Canary Audit (4-Agent)":
                 st.error(f"Failed to read file: {e}")
                 st.stop()
 
-            st.info(f"Loaded {len(c_players)} profiles.")
-            apply_c_anon = st.checkbox("Apply L2/L3 Auto-Anonymization before auditing", value=False, key="canary_batch_anon")
+            st.info(f"Loaded {len(c_players)} profiles from `{canary_batch_file.name}`.")
 
-            if st.button("Run 4-Agent Batch Canary Audit", type="primary"):
+            # Step 1: Deterministic Batch Anonymize & Save
+            st.markdown("#### Step 1. Batch Anonymize & Save (L2 + L3)")
+            a1, a2 = st.columns([1, 2], gap="medium")
+            with a1:
+                anon_seed = st.number_input("Random Seed (Reproducible)", min_value=0, max_value=999999, value=42, step=1, key="batch_anon_seed")
+            with a2:
+                st.markdown("<div style='height:26px;'></div>", unsafe_allow_html=True)
+                if st.button("1. Batch Anonymize & Save Cohort (L2 + L3)", use_container_width=True, key="btn_batch_anon_save"):
+                    rng = random.Random(int(anon_seed))
+                    anon_list = []
+                    for p_item in c_players:
+                        ap, _ = anonymize_profile(p_item, rng=rng, seed_label=int(anon_seed))
+                        anon_list.append(ap)
+                    st.session_state.saved_anon_cohort = anon_list
+                    st.session_state.saved_anon_meta = {
+                        "count": len(anon_list),
+                        "seed": int(anon_seed),
+                        "source": canary_batch_file.name,
+                    }
+                    st.toast(f"Saved {len(anon_list)} anonymized profiles (seed={int(anon_seed)}). Ready for Mode 2 & Mode 3.")
+
+        has_saved_anon = bool(st.session_state.get("saved_anon_cohort"))
+        if has_saved_anon:
+            meta = st.session_state.get("saved_anon_meta", {})
+            saved_cnt = meta.get("count", len(st.session_state.saved_anon_cohort))
+            saved_seed = meta.get("seed", 42)
+            saved_json_str = json.dumps(st.session_state.saved_anon_cohort, ensure_ascii=False, indent=2)
+
+            st.success(
+                f"Saved Anonymized Cohort Active: **{saved_cnt} profiles** (seed=`{saved_seed}`). "
+                "Mode 2 audit and Mode 3 backtest can now reuse this exact same dataset without re-perturbing."
+            )
+            dl_col, prev_col = st.columns([1.2, 2], gap="medium")
+            with dl_col:
+                st.download_button(
+                    label="💾 Download Anonymized Cohort (.json)",
+                    data=saved_json_str.encode("utf-8"),
+                    file_name=f"players_anon_{saved_cnt}_seed{saved_seed}.json",
+                    mime="application/json",
+                    use_container_width=True,
+                )
+            with prev_col:
+                with st.expander("Preview Saved Anonymized Cohort (First 5 Rows)"):
+                    st.dataframe(pd.DataFrame(st.session_state.saved_anon_cohort).head(5), use_container_width=True)
+
+        if c_players is not None or has_saved_anon:
+            st.markdown("#### Step 2. Run 4-Agent Batch Canary Audit")
+            if has_saved_anon and c_players is not None:
+                audit_source = st.radio(
+                    "Dataset to Audit",
+                    [
+                        "Use Saved Anonymized Cohort (Recommended — Aligned with Mode 3)",
+                        "Use Raw Uploaded File (Unmasked Baseline Leakage Test)",
+                    ],
+                    horizontal=True,
+                    key="canary_audit_source",
+                )
+                target_cohort = (
+                    st.session_state.saved_anon_cohort
+                    if audit_source.startswith("Use Saved")
+                    else c_players
+                )
+            elif has_saved_anon:
+                target_cohort = st.session_state.saved_anon_cohort
+                st.caption("Auditing the saved anonymized cohort in session.")
+            else:
+                target_cohort = c_players
+                st.caption("Auditing the uploaded file directly (click Step 1 above first if you want to anonymize & save).")
+
+            if st.button("2. Run 4-Agent Batch Canary Audit", type="primary"):
                 client = get_poe_client(poe_api_key)
                 prog = st.progress(0)
                 st_msg = st.empty()
                 audit_rows = []
                 audit_jsonl = []
 
-                for idx, p in enumerate(c_players):
-                    if apply_c_anon:
-                        p, _ = anonymize_profile(p)
+                for idx, p in enumerate(target_cohort):
                     pid = str(p.get("player_id", f"Player_{idx+1}"))
-                    st.session_state.current_player_id = f"{pid} ({idx + 1}/{len(c_players)} Audit)"
-                    st_msg.caption(f"Auditing ({idx + 1}/{len(c_players)}): {pid}")
+                    st.session_state.current_player_id = f"{pid} ({idx + 1}/{len(target_cohort)} Audit)"
+                    st_msg.caption(f"Auditing ({idx + 1}/{len(target_cohort)}): {pid}")
                     p_str = json.dumps(p, ensure_ascii=False, indent=2)
 
                     for r in AGENT_SPECS.keys():
@@ -1415,7 +1488,7 @@ elif mode == "2. L4 Canary Audit (4-Agent)":
                         row[f"{short_name}_Top3"] = g_str
                     row["Status"] = "FLAGGED" if any_flag else "CLEAN"
                     audit_rows.append(row)
-                    prog.progress((idx + 1) / len(c_players))
+                    prog.progress((idx + 1) / len(target_cohort))
 
                 audit_df = pd.DataFrame(audit_rows)
                 flagged_cnt = int((audit_df["Status"] == "FLAGGED").sum())
@@ -1452,23 +1525,48 @@ elif mode == "2. L4 Canary Audit (4-Agent)":
 # ==========================================
 elif mode == "3. Batch Backtest":
     st.subheader("Batch Historical Backtest")
-    st.write("Upload your anonymized cohort (`players_anon_30.json` or `.csv`) to run the 4-Agent committee across all players.")
-    uploaded_file = st.file_uploader("Upload Cohort Data (.json / .csv)", type=["json", "csv"])
+    st.write("Reuse the saved anonymized cohort from Mode 2 or upload a saved `players_anon_*.json` / `.csv` file to run the 4-Agent committee.")
 
-    if uploaded_file is not None:
-        try:
-            if uploaded_file.name.lower().endswith(".csv"):
-                players = pd.read_csv(uploaded_file).to_dict(orient="records")
+    players = None
+    apply_batch_anon = False
+
+    has_m2_anon = bool(st.session_state.get("saved_anon_cohort"))
+    use_m2_cohort = False
+    if has_m2_anon:
+        meta = st.session_state.get("saved_anon_meta", {})
+        use_m2_cohort = st.checkbox(
+            f"Reuse saved anonymized cohort from Mode 2 ({meta.get('count', len(st.session_state.saved_anon_cohort))} profiles, seed={meta.get('seed', 42)})",
+            value=True,
+            key="m3_reuse_m2_anon",
+        )
+
+    if use_m2_cohort:
+        players = st.session_state.saved_anon_cohort
+        st.success(f"Reusing exact Mode 2 anonymized cohort ({len(players)} profiles). Auto-anonymization is disabled to prevent double perturbation.")
+    else:
+        uploaded_file = st.file_uploader("Upload Cohort Data (.json / .csv)", type=["json", "csv"])
+        if uploaded_file is not None:
+            try:
+                if uploaded_file.name.lower().endswith(".csv"):
+                    players = pd.read_csv(uploaded_file).to_dict(orient="records")
+                else:
+                    raw_data = json.load(uploaded_file)
+                    players = raw_data if isinstance(raw_data, list) else [raw_data]
+            except Exception as e:
+                st.error(f"Failed to read file: {e}")
+                st.stop()
+
+            already_anon = any(isinstance(x, dict) and "anonymization_status" in x for x in players)
+            if already_anon:
+                st.success(f"Loaded {len(players)} pre-anonymized profiles (`anonymization_status` detected — no re-perturbation needed).")
             else:
-                raw_data = json.load(uploaded_file)
-                players = raw_data if isinstance(raw_data, list) else [raw_data]
-        except Exception as e:
-            st.error(f"Failed to read file: {e}")
-            st.stop()
+                st.info(f"Loaded {len(players)} player profiles.")
+                apply_batch_anon = st.checkbox(
+                    "Apply L2/L3 Auto-Anonymization before running (Tip: for strict Mode 2 ↔ Mode 3 alignment, anonymize & save in Mode 2 first)",
+                    value=False,
+                )
 
-        st.info(f"Loaded {len(players)} player profiles.")
-        apply_batch_anon = st.checkbox("Apply L2/L3 Auto-Anonymization before running", value=False)
-
+    if players is not None:
         with st.expander("Preview Data (First 5 Rows)"):
             st.dataframe(pd.DataFrame(players).head(5), use_container_width=True)
 
