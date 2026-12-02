@@ -369,10 +369,12 @@ AGENT_SPECS = {
         "default_model": "Claude-Sonnet-4.6",
         "color": "#D97706",
         "prompt": (
-            "You are a football transfer market economist focused on Buy-Low, Sell-High arbitrage. "
-            "Assess valuation percentile, stepping-stone league premium, and 5-year 3x ROI risk/reward. "
-            "Return strict JSON in English: "
-            '{"value_score": 1-10, "fair_multiple_5y": 2.5, "upside_case": "...", "summary": "concise 1-sentence summary"}'
+            "You are a football transfer market economist focused on Buy-Low, Sell-High arbitrage for U21 prospects. "
+            "Scale note: valuation_quartile Q1 = cheapest bottom 25% (lowest entry cost, highest upside leverage), "
+            "Q2 = 25th-50th percentile (below-median), Q3 = 50th-75th percentile (above-median), Q4 = most expensive top 25%. "
+            "Assess entry valuation, stepping-stone league premium, and 5-year 3x ROI risk/reward relative to U21 peers. "
+            "Keep JSON fields concise. Return strict JSON in English: "
+            '{"value_score": 1-10, "fair_multiple_5y": 2.5, "upside_case": "concise 1-2 sentences", "summary": "concise 1-sentence summary"}'
         ),
     },
     "risk_skeptic": {
@@ -381,8 +383,13 @@ AGENT_SPECS = {
         "default_model": "Gemini-3.1-Pro",
         "color": "#DC2626",
         "prompt": (
-            "You are the Transfer Risk Skeptic (Devil's Advocate). Your sole job is to expose why this player "
-            "could become a bust: small sample size, weak-league stat padding, physical/injury flags, or valuation traps. "
+            "You are the Transfer Risk Skeptic (Devil's Advocate) evaluating 19-20yo U21 prospects. "
+            "Scale note: valuation_quartile Q1 = cheapest bottom 25% (low financial risk), Q2 = below-median, "
+            "Q3 = above-median, Q4 = most expensive top 25% (highest overpayment risk). "
+            "Calibration anchor: a typical 19-20yo first-tier prospect with 800-1800 senior minutes and 60-75 attributes "
+            "has bust_risk_score = 5. Do NOT give 8-10 merely for normal youth developmental gaps or ~1,000 minutes. "
+            "Use 2-4 for low-cost (Q1/Q2) profiles with solid minutes and clear upside traits, 5-6 for moderate uncertainty, "
+            "and reserve 8-10 strictly for severe structural flaws or expensive Q3/Q4 valuation traps with weak output. "
             "Return strict JSON in English: "
             '{"bust_risk_score": 1-10, "red_flags": ["..."], "summary": "concise 1-sentence summary"}'
         ),
@@ -393,9 +400,12 @@ AGENT_SPECS = {
         "default_model": "GPT-5.4",
         "color": "#059669",
         "prompt": (
-            "You are the Chief Scout & Transfer Investment Chair. Synthesize all three specialist reports, weighing "
-            "sporting upside, valuation odds, and red flags. Issue BUY only if 5-year value appreciation >= 3x is "
-            "realistic with controlled downside (target top 30%-40% selectivity); otherwise PASS. "
+            "You are the Chief Scout & Transfer Investment Chair for a U21 scouting fund. Synthesize all three specialist reports, "
+            "weighing sporting upside, asymmetric entry valuation (Q1/Q2 = low cost, Q3/Q4 = high cost), and red flags. "
+            "Early-stage U21 investing always involves developmental uncertainty—do NOT automatically PASS every prospect just because "
+            "the Risk Skeptic notes routine youth gaps. Calibrate investment_score across 1-100 (typical average U21 prospect ~50; "
+            "strong buy-low candidates 65-85). Issue BUY for the top 30%-40% risk-adjusted candidates with a credible path to >=3x "
+            "5-year appreciation (typically investment_score >= 65); otherwise PASS. "
             'Return strict JSON in English: {"decision": "BUY" or "PASS", "investment_score": 1-100, "key_reason": "concise verdict rationale"}'
         ),
     },
@@ -466,6 +476,26 @@ SENSITIVE_KEYS = {
     "season", "year", "potential", "market_value_eur",
 }
 
+QUARTILE_LABEL_MAP = {
+    "Q1": "Q1 (Bottom 25% — Lowest Market Value / Cheapest)",
+    "Q2": "Q2 (25th-50th Percentile — Below-Median Value)",
+    "Q3": "Q3 (50th-75th Percentile — Above-Median Value)",
+    "Q4": "Q4 (Top 25% — Highest Market Value / Most Expensive)",
+}
+
+
+def clarify_valuation_quartile(profile: dict) -> dict:
+    """Expand bare Q1-Q4 quartile codes into unambiguous labels so LLMs never invert the price scale."""
+    if not isinstance(profile, dict):
+        return profile
+    out = dict(profile)
+    vq = out.get("valuation_quartile")
+    if isinstance(vq, str):
+        code = vq.strip().upper()
+        if code in QUARTILE_LABEL_MAP:
+            out["valuation_quartile"] = QUARTILE_LABEL_MAP[code]
+    return out
+
 def anonymize_profile(raw: dict, rng=None, seed_label=None) -> tuple[dict, list[str]]:
     gen = rng if rng is not None else random
     removed = []
@@ -506,6 +536,7 @@ def anonymize_profile(raw: dict, rng=None, seed_label=None) -> tuple[dict, list[
         cleaned["anonymization_status"] = f"L2_Masked + L3_Perturbed(±4%, seed={seed_label})"
     else:
         cleaned["anonymization_status"] = "L2_Masked + L3_Perturbed(±4%)"
+    cleaned = clarify_valuation_quartile(cleaned)
     return cleaned, removed
 
 
@@ -539,7 +570,7 @@ def call_poe_json(client: OpenAI, model: str, system_prompt: str, user_content: 
             resp = client.chat.completions.create(
                 model=model,
                 temperature=0.2,
-                max_tokens=2048,
+                max_tokens=3072,
                 messages=[
                     {"role": "system", "content": strict_system},
                     {"role": "user", "content": user_content},
@@ -1071,7 +1102,7 @@ if mode == "1. Single-Player Scouting":
         client = get_poe_client(poe_api_key)
         pid = str(profile.get("player_id", "Unknown_Player"))
         st.session_state.current_player_id = f"{pid} (Canary)"
-        p_str = json.dumps(profile, ensure_ascii=False, indent=2)
+        p_str = json.dumps(clarify_valuation_quartile(profile), ensure_ascii=False, indent=2)
 
         for r in AGENT_SPECS.keys():
             st.session_state.agent_states[r] = {"status": "WORKING", "bubble": "Checking identity...", "badge": ""}
@@ -1108,7 +1139,7 @@ if mode == "1. Single-Player Scouting":
         client = get_poe_client(poe_api_key)
         pid = str(profile.get("player_id", "Unknown_Player"))
         st.session_state.current_player_id = pid
-        p_str = json.dumps(profile, ensure_ascii=False, indent=2)
+        p_str = json.dumps(clarify_valuation_quartile(profile), ensure_ascii=False, indent=2)
 
         for r in ["tech_scout", "valuation_analyst", "risk_skeptic"]:
             st.session_state.agent_states[r] = {"status": "WORKING", "bubble": "Analyzing metrics...", "badge": ""}
@@ -1329,7 +1360,7 @@ elif mode == "2. L4 Canary Audit (4-Agent)":
             with office_placeholder:
                 render_pixel_office(st.session_state.agent_states, active_models, st.session_state.current_player_id)
 
-            res_4 = run_4agent_canary(client, active_models, json.dumps(prof, ensure_ascii=False, indent=2))
+            res_4 = run_4agent_canary(client, active_models, json.dumps(clarify_valuation_quartile(prof), ensure_ascii=False, indent=2))
 
             for r, rep in res_4.items():
                 if "error" in rep:
@@ -1446,7 +1477,7 @@ elif mode == "2. L4 Canary Audit (4-Agent)":
                     pid = str(p.get("player_id", f"Player_{idx+1}"))
                     st.session_state.current_player_id = f"{pid} ({idx + 1}/{len(target_cohort)} Audit)"
                     st_msg.caption(f"Auditing ({idx + 1}/{len(target_cohort)}): {pid}")
-                    p_str = json.dumps(p, ensure_ascii=False, indent=2)
+                    p_str = json.dumps(clarify_valuation_quartile(p), ensure_ascii=False, indent=2)
 
                     for r in AGENT_SPECS.keys():
                         st.session_state.agent_states[r] = {"status": "WORKING", "bubble": "Auditing...", "badge": ""}
@@ -1583,7 +1614,7 @@ elif mode == "3. Batch Backtest":
                 pid = str(p.get("player_id", f"Player_{idx+1}"))
                 st.session_state.current_player_id = f"{pid} ({idx + 1}/{len(players)})"
                 status_text.caption(f"Evaluating ({idx + 1}/{len(players)}): {pid}")
-                p_str = json.dumps(p, ensure_ascii=False, indent=2)
+                p_str = json.dumps(clarify_valuation_quartile(p), ensure_ascii=False, indent=2)
 
                 for r in ["tech_scout", "valuation_analyst", "risk_skeptic"]:
                     st.session_state.agent_states[r] = {"status": "WORKING", "bubble": "Analyzing...", "badge": ""}
